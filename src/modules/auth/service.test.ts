@@ -12,6 +12,7 @@ import {
 import { prisma } from "../../lib/prisma.js";
 import AuthenticationError from "../../errors/AuthenticationError.js";
 import ConflictError from "../../errors/ConflictError.js";
+import { hashToken } from "../../utils/tokenHash.js";
 
 const testEnv = {
   JWT_ACCESS_SECRET: "test-access-secret",
@@ -53,6 +54,9 @@ let verifyPasswordMock: jest.MockedFunction<
 let sendVerificationEmailMock: jest.MockedFunction<
   typeof import("../../services/email/index.js").sendVerificationEmail
 >;
+let sendPasswordResetEmailMock: jest.MockedFunction<
+  typeof import("../../services/email/index.js").sendPasswordResetEmail
+>;
 let generateAccessTokenMock: jest.MockedFunction<
   typeof import("../../utils/jwt.js").generateAccessToken
 >;
@@ -62,8 +66,21 @@ let generateRefreshTokenMock: jest.MockedFunction<
 let userFindFirstMock: jest.SpiedFunction<typeof prisma.user.findFirst>;
 let userFindUniqueMock: jest.SpiedFunction<typeof prisma.user.findUnique>;
 let userCreateMock: jest.SpiedFunction<typeof prisma.user.create>;
+let userUpdateMock: jest.SpiedFunction<typeof prisma.user.update>;
 let userSessionCreateMock: jest.SpiedFunction<
   typeof prisma.userSession.create
+>;
+let userSessionUpdateManyMock: jest.SpiedFunction<
+  typeof prisma.userSession.updateMany
+>;
+let emailVerificationFindUniqueMock: jest.SpiedFunction<
+  typeof prisma.emailVerificationToken.findUnique
+>;
+let passwordResetFindUniqueMock: jest.SpiedFunction<
+  typeof prisma.passwordResetToken.findUnique
+>;
+let passwordResetUpdateMock: jest.SpiedFunction<
+  typeof prisma.passwordResetToken.update
 >;
 let transactionMock: jest.SpiedFunction<typeof prisma.$transaction>;
 
@@ -98,6 +115,7 @@ beforeAll(async () => {
   hashPasswordMock = jest.mocked(password.hashPassword);
   verifyPasswordMock = jest.mocked(password.verifyPassword);
   sendVerificationEmailMock = jest.mocked(email.sendVerificationEmail);
+  sendPasswordResetEmailMock = jest.mocked(email.sendPasswordResetEmail);
   generateAccessTokenMock = jest.mocked(jwt.generateAccessToken);
   generateRefreshTokenMock = jest.mocked(jwt.generateRefreshToken);
 });
@@ -106,13 +124,25 @@ beforeEach(() => {
   userFindFirstMock = jest.spyOn(prisma.user, "findFirst");
   userFindUniqueMock = jest.spyOn(prisma.user, "findUnique");
   userCreateMock = jest.spyOn(prisma.user, "create");
+  userUpdateMock = jest.spyOn(prisma.user, "update");
   userSessionCreateMock = jest.spyOn(prisma.userSession, "create");
+  userSessionUpdateManyMock = jest.spyOn(prisma.userSession, "updateMany");
+  emailVerificationFindUniqueMock = jest.spyOn(
+    prisma.emailVerificationToken,
+    "findUnique",
+  );
+  passwordResetFindUniqueMock = jest.spyOn(
+    prisma.passwordResetToken,
+    "findUnique",
+  );
+  passwordResetUpdateMock = jest.spyOn(prisma.passwordResetToken, "update");
   transactionMock = jest.spyOn(prisma, "$transaction");
 
   hashPasswordMock.mockReset();
   hashPasswordMock.mockResolvedValue("hashed-password");
   verifyPasswordMock.mockReset();
   sendVerificationEmailMock.mockReset();
+  sendPasswordResetEmailMock.mockReset();
   generateAccessTokenMock.mockReset();
   generateAccessTokenMock.mockReturnValue("access-token");
   generateRefreshTokenMock.mockReset();
@@ -276,6 +306,327 @@ describe("profile", () => {
       role: "USER",
       isEmailVerified: true,
       hasPassword: true,
+    });
+  });
+});
+
+describe("updateProfile", () => {
+  it("updates a username and returns only public user fields", async () => {
+    userFindFirstMock.mockResolvedValue(null);
+    userUpdateMock.mockResolvedValue({
+      ...user,
+      username: "NewPlayer",
+    } as never);
+
+    await expect(
+      service.updateProfile(12, { username: "NewPlayer" }),
+    ).resolves.toEqual({
+      id: 12,
+      email: "player@example.com",
+      username: "NewPlayer",
+      role: "USER",
+      isEmailVerified: true,
+      hasPassword: true,
+    });
+
+    expect(userFindFirstMock).toHaveBeenCalledWith({
+      where: {
+        username: { equals: "NewPlayer", mode: "insensitive" },
+        NOT: { id: 12 },
+      },
+    });
+    expect(userUpdateMock).toHaveBeenCalledWith({
+      where: { id: 12 },
+      data: { username: "NewPlayer" },
+    });
+  });
+
+  it("rejects a username that already belongs to another user", async () => {
+    userFindFirstMock.mockResolvedValue({
+      ...user,
+      id: 24,
+      username: "NewPlayer",
+    } as never);
+
+    await expect(
+      service.updateProfile(12, { username: "NewPlayer" }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      details: [
+        expect.objectContaining({
+          field: "username",
+          code: "USERNAME_ALREADY_EXISTS",
+        }),
+      ],
+    });
+    expect(userUpdateMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("resendVerification", () => {
+  it("does not disclose or email when the account is missing or already verified", async () => {
+    userFindUniqueMock.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      ...user,
+      isEmailVerified: true,
+    } as never);
+
+    await expect(
+      service.resendVerification({ email: user.email, lang: "en" }),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.resendVerification({ email: user.email, lang: "en" }),
+    ).resolves.toBeUndefined();
+
+    expect(transactionMock).not.toHaveBeenCalled();
+    expect(sendVerificationEmailMock).not.toHaveBeenCalled();
+  });
+
+  it("invalidates old verification tokens and emails a new token", async () => {
+    userFindUniqueMock.mockResolvedValue({
+      ...user,
+      isEmailVerified: false,
+    } as never);
+
+    const tx = {
+      emailVerificationToken: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 } as never),
+        create: jest.fn().mockResolvedValue({ id: 2 } as never),
+      },
+    };
+    transactionMock.mockImplementation(async (operation) => {
+      const callback = operation as unknown as (
+        transaction: typeof prisma,
+      ) => Promise<unknown>;
+      return callback(tx as never) as never;
+    });
+
+    await service.resendVerification({ email: user.email, lang: "pl" });
+
+    expect(tx.emailVerificationToken.updateMany).toHaveBeenCalledWith({
+      where: { userId: 12, usedAt: null },
+      data: { usedAt: expect.any(Date) },
+    });
+    expect(tx.emailVerificationToken.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: 12,
+        tokenHash: hashToken("verification-token"),
+        expiresAt: expect.any(Date),
+      }),
+    });
+    expect(sendVerificationEmailMock).toHaveBeenCalledWith({
+      email: user.email,
+      token: "verification-token",
+      lang: "pl",
+    });
+  });
+});
+
+describe("forgotPassword", () => {
+  it("does not reveal whether an email address belongs to an account", async () => {
+    userFindUniqueMock.mockResolvedValue(null);
+
+    await expect(
+      service.forgotPassword({ email: user.email, lang: "en" }),
+    ).resolves.toBeUndefined();
+
+    expect(transactionMock).not.toHaveBeenCalled();
+    expect(sendPasswordResetEmailMock).not.toHaveBeenCalled();
+  });
+
+  it("invalidates prior reset tokens and sends a new reset email", async () => {
+    userFindUniqueMock.mockResolvedValue(user as never);
+
+    const tx = {
+      passwordResetToken: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 } as never),
+        create: jest.fn().mockResolvedValue({ id: 2 } as never),
+      },
+    };
+    transactionMock.mockImplementation(async (operation) => {
+      const callback = operation as unknown as (
+        transaction: typeof prisma,
+      ) => Promise<unknown>;
+      return callback(tx as never) as never;
+    });
+
+    await service.forgotPassword({ email: user.email, lang: "it" });
+
+    expect(tx.passwordResetToken.updateMany).toHaveBeenCalledWith({
+      where: { userId: 12, usedAt: null },
+      data: { usedAt: expect.any(Date) },
+    });
+    expect(tx.passwordResetToken.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: 12,
+        tokenHash: expect.any(String),
+        expiresAt: expect.any(Date),
+      }),
+    });
+    expect(sendPasswordResetEmailMock).toHaveBeenCalledWith({
+      email: user.email,
+      token: expect.any(String),
+      lang: "it",
+    });
+  });
+});
+
+describe("resetPassword", () => {
+  it("rejects missing, used, and expired reset tokens", async () => {
+    passwordResetFindUniqueMock.mockResolvedValueOnce(null);
+
+    await expect(
+      service.resetPassword({ token: "missing", newPassword: "new-password" }),
+    ).rejects.toMatchObject({ code: "INVALID_PASSWORD_RESET_TOKEN" });
+
+    passwordResetFindUniqueMock.mockResolvedValueOnce({
+      id: 3,
+      userId: 12,
+      usedAt: new Date(),
+      expiresAt: new Date(Date.now() + 60_000),
+    } as never);
+    await expect(
+      service.resetPassword({ token: "used", newPassword: "new-password" }),
+    ).rejects.toMatchObject({ code: "PASSWORD_RESET_TOKEN_USED" });
+
+    passwordResetFindUniqueMock.mockResolvedValueOnce({
+      id: 4,
+      userId: 12,
+      usedAt: null,
+      expiresAt: new Date("2000-01-01T00:00:00.000Z"),
+    } as never);
+    await expect(
+      service.resetPassword({ token: "expired", newPassword: "new-password" }),
+    ).rejects.toMatchObject({ code: "PASSWORD_RESET_TOKEN_EXPIRED" });
+
+    expect(hashPasswordMock).not.toHaveBeenCalled();
+    expect(transactionMock).not.toHaveBeenCalled();
+  });
+
+  it("updates the password, consumes the token, and revokes active sessions", async () => {
+    passwordResetFindUniqueMock.mockResolvedValue({
+      id: 5,
+      userId: 12,
+      tokenHash: hashToken("valid-token"),
+      usedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+    } as never);
+    hashPasswordMock.mockResolvedValue("new-hashed-password");
+    userUpdateMock.mockResolvedValue(user as never);
+    passwordResetUpdateMock.mockResolvedValue({ id: 5 } as never);
+    userSessionUpdateManyMock.mockResolvedValue({ count: 2 } as never);
+    transactionMock.mockImplementation(async () => [] as never);
+
+    await expect(
+      service.resetPassword({
+        token: "valid-token",
+        newPassword: "new-password",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(passwordResetFindUniqueMock).toHaveBeenCalledWith({
+      where: { tokenHash: hashToken("valid-token") },
+    });
+    expect(hashPasswordMock).toHaveBeenCalledWith("new-password");
+    expect(userUpdateMock).toHaveBeenCalledWith({
+      where: { id: 12 },
+      data: { passwordHash: "new-hashed-password" },
+    });
+    expect(passwordResetUpdateMock).toHaveBeenCalledWith({
+      where: { id: 5 },
+      data: { usedAt: expect.any(Date) },
+    });
+    expect(userSessionUpdateManyMock).toHaveBeenCalledWith({
+      where: { userId: 12, revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
+    expect(transactionMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("verifyEmail", () => {
+  it("rejects missing, used, and expired verification tokens", async () => {
+    const findToken = jest.spyOn(prisma.emailVerificationToken, "findUnique");
+    findToken.mockResolvedValueOnce(null);
+
+    await expect(service.verifyEmail({ token: "missing" })).rejects.toMatchObject(
+      { code: "INVALID_EMAIL_VERIFICATION_TOKEN" },
+    );
+
+    findToken.mockResolvedValueOnce({
+      id: 6,
+      userId: 12,
+      usedAt: new Date(),
+      expiresAt: new Date(Date.now() + 60_000),
+      user,
+    } as never);
+    await expect(service.verifyEmail({ token: "used" })).rejects.toMatchObject({
+      code: "EMAIL_VERIFICATION_TOKEN_USED",
+    });
+
+    findToken.mockResolvedValueOnce({
+      id: 7,
+      userId: 12,
+      usedAt: null,
+      expiresAt: new Date("2000-01-01T00:00:00.000Z"),
+      user,
+    } as never);
+    await expect(
+      service.verifyEmail({ token: "expired" }),
+    ).rejects.toMatchObject({ code: "EMAIL_VERIFICATION_TOKEN_EXPIRED" });
+
+    expect(transactionMock).not.toHaveBeenCalled();
+  });
+
+  it("consumes a valid token and marks the user's email as verified", async () => {
+    const findToken = jest.spyOn(prisma.emailVerificationToken, "findUnique");
+    findToken.mockResolvedValue({
+      id: 8,
+      userId: 12,
+      usedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user,
+    } as never);
+
+    const tx = {
+      emailVerificationToken: {
+        update: jest.fn().mockResolvedValue({ id: 8 } as never),
+      },
+      user: {
+        update: jest.fn().mockResolvedValue({
+          ...user,
+          isEmailVerified: true,
+        } as never),
+      },
+    };
+    transactionMock.mockImplementation(async (operation) => {
+      const callback = operation as unknown as (
+        transaction: typeof prisma,
+      ) => Promise<unknown>;
+      return callback(tx as never) as never;
+    });
+
+    await expect(
+      service.verifyEmail({ token: "valid-verification-token" }),
+    ).resolves.toEqual({
+      id: 12,
+      email: "player@example.com",
+      username: "Player",
+      role: "USER",
+      isEmailVerified: true,
+      hasPassword: true,
+    });
+
+    expect(findToken).toHaveBeenCalledWith({
+      where: { tokenHash: hashToken("valid-verification-token") },
+      include: { user: true },
+    });
+    expect(tx.emailVerificationToken.update).toHaveBeenCalledWith({
+      where: { id: 8 },
+      data: { usedAt: expect.any(Date) },
+    });
+    expect(tx.user.update).toHaveBeenCalledWith({
+      where: { id: 12 },
+      data: { isEmailVerified: true },
     });
   });
 });

@@ -63,6 +63,9 @@ let generateAccessTokenMock: jest.MockedFunction<
 let generateRefreshTokenMock: jest.MockedFunction<
   typeof import("../../utils/jwt.js").generateRefreshToken
 >;
+let verifyRefreshTokenMock: jest.MockedFunction<
+  typeof import("../../utils/jwt.js").verifyRefreshToken
+>;
 let userFindFirstMock: jest.SpiedFunction<typeof prisma.user.findFirst>;
 let userFindUniqueMock: jest.SpiedFunction<typeof prisma.user.findUnique>;
 let userCreateMock: jest.SpiedFunction<typeof prisma.user.create>;
@@ -70,8 +73,17 @@ let userUpdateMock: jest.SpiedFunction<typeof prisma.user.update>;
 let userSessionCreateMock: jest.SpiedFunction<
   typeof prisma.userSession.create
 >;
+let userSessionFindFirstMock: jest.SpiedFunction<
+  typeof prisma.userSession.findFirst
+>;
+let userSessionUpdateMock: jest.SpiedFunction<
+  typeof prisma.userSession.update
+>;
 let userSessionUpdateManyMock: jest.SpiedFunction<
   typeof prisma.userSession.updateMany
+>;
+let userOAuthAccountFindUniqueMock: jest.SpiedFunction<
+  typeof prisma.userOAuthAccount.findUnique
 >;
 let emailVerificationFindUniqueMock: jest.SpiedFunction<
   typeof prisma.emailVerificationToken.findUnique
@@ -118,6 +130,7 @@ beforeAll(async () => {
   sendPasswordResetEmailMock = jest.mocked(email.sendPasswordResetEmail);
   generateAccessTokenMock = jest.mocked(jwt.generateAccessToken);
   generateRefreshTokenMock = jest.mocked(jwt.generateRefreshToken);
+  verifyRefreshTokenMock = jest.mocked(jwt.verifyRefreshToken);
 });
 
 beforeEach(() => {
@@ -126,7 +139,13 @@ beforeEach(() => {
   userCreateMock = jest.spyOn(prisma.user, "create");
   userUpdateMock = jest.spyOn(prisma.user, "update");
   userSessionCreateMock = jest.spyOn(prisma.userSession, "create");
+  userSessionFindFirstMock = jest.spyOn(prisma.userSession, "findFirst");
+  userSessionUpdateMock = jest.spyOn(prisma.userSession, "update");
   userSessionUpdateManyMock = jest.spyOn(prisma.userSession, "updateMany");
+  userOAuthAccountFindUniqueMock = jest.spyOn(
+    prisma.userOAuthAccount,
+    "findUnique",
+  );
   emailVerificationFindUniqueMock = jest.spyOn(
     prisma.emailVerificationToken,
     "findUnique",
@@ -147,6 +166,8 @@ beforeEach(() => {
   generateAccessTokenMock.mockReturnValue("access-token");
   generateRefreshTokenMock.mockReset();
   generateRefreshTokenMock.mockReturnValue("refresh-token");
+  verifyRefreshTokenMock.mockReset();
+  verifyRefreshTokenMock.mockReturnValue({ sub: "12" } as never);
 });
 
 afterEach(() => {
@@ -627,6 +648,277 @@ describe("verifyEmail", () => {
     expect(tx.user.update).toHaveBeenCalledWith({
       where: { id: 12 },
       data: { isEmailVerified: true },
+    });
+  });
+
+  describe("login negative branches", () => {
+    it("returns the same authentication error when the account does not exist", async () => {
+      userFindUniqueMock.mockResolvedValue(null);
+
+      await expect(
+        service.login({ email: "missing@example.com", password: "password123" }),
+      ).rejects.toBeInstanceOf(AuthenticationError);
+
+      expect(verifyPasswordMock).not.toHaveBeenCalled();
+      expect(userSessionCreateMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects OAuth-only accounts for password login", async () => {
+      userFindUniqueMock.mockResolvedValue({
+        ...user,
+        passwordHash: null,
+      } as never);
+
+      await expect(
+        service.login({ email: user.email, password: "password123" }),
+      ).rejects.toBeInstanceOf(AuthenticationError);
+
+      expect(verifyPasswordMock).not.toHaveBeenCalled();
+      expect(userSessionCreateMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("loginWithGoogle", () => {
+    const googleUser = {
+      providerAccountId: "google-42",
+      email: "player@example.com",
+      emailVerified: true,
+    };
+
+    it("creates a session for an already linked Google account", async () => {
+      userOAuthAccountFindUniqueMock.mockResolvedValue({
+        id: 1,
+        user,
+      } as never);
+      userSessionCreateMock.mockResolvedValue({ id: 55 } as never);
+
+      await expect(service.loginWithGoogle(googleUser)).resolves.toMatchObject({
+        accessToken: "access-token",
+        refreshToken: "refresh-token",
+      });
+
+      expect(userOAuthAccountFindUniqueMock).toHaveBeenCalledWith({
+        where: {
+          provider_providerAccountId: {
+            provider: "GOOGLE",
+            providerAccountId: "google-42",
+          },
+        },
+        include: { user: true },
+      });
+    });
+
+    it("does not link Google to an existing local account", async () => {
+      userOAuthAccountFindUniqueMock.mockResolvedValue(null);
+      userFindUniqueMock.mockResolvedValue(user as never);
+
+      await expect(service.loginWithGoogle(googleUser)).rejects.toMatchObject({
+        code: "GOOGLE_ACCOUNT_NOT_LINKED",
+      });
+
+      expect(userCreateMock).not.toHaveBeenCalled();
+      expect(userSessionCreateMock).not.toHaveBeenCalled();
+    });
+
+    it("creates and links a new OAuth-only user", async () => {
+      userOAuthAccountFindUniqueMock.mockResolvedValue(null);
+      userFindUniqueMock.mockResolvedValue(null);
+      userCreateMock.mockResolvedValue({
+        ...user,
+        passwordHash: null,
+      } as never);
+      userSessionCreateMock.mockResolvedValue({ id: 55 } as never);
+
+      await expect(service.loginWithGoogle(googleUser)).resolves.toMatchObject({
+        accessToken: "access-token",
+        refreshToken: "refresh-token",
+      });
+
+      expect(userCreateMock).toHaveBeenCalledWith({
+        data: {
+          email: googleUser.email,
+          username: googleUser.email,
+          passwordHash: null,
+          isEmailVerified: true,
+          oauthAccounts: {
+            create: {
+              provider: "GOOGLE",
+              providerAccountId: "google-42",
+            },
+          },
+        },
+      });
+    });
+  });
+
+  describe("refresh", () => {
+    it("rejects refresh tokens that cannot be verified", async () => {
+      verifyRefreshTokenMock.mockImplementation(() => {
+        throw new Error("invalid signature");
+      });
+
+      await expect(service.refresh("invalid-refresh-token")).rejects.toMatchObject(
+        { code: "INVALID_REFRESH_TOKEN" },
+      );
+      expect(userSessionFindFirstMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects refresh tokens without an active matching session", async () => {
+      verifyRefreshTokenMock.mockReturnValue({ sub: "12" } as never);
+      userSessionFindFirstMock.mockResolvedValue(null);
+
+      await expect(service.refresh("refresh-token")).rejects.toMatchObject({
+        code: "INVALID_REFRESH_TOKEN",
+      });
+      expect(userFindUniqueMock).not.toHaveBeenCalled();
+    });
+
+    it("rotates the refresh session and issues a new access token", async () => {
+      verifyRefreshTokenMock.mockReturnValue({ sub: "12" } as never);
+      userSessionFindFirstMock.mockResolvedValue({
+        id: 55,
+        userId: 12,
+      } as never);
+      userFindUniqueMock.mockResolvedValue(user as never);
+      generateRefreshTokenMock.mockReturnValue("rotated-refresh-token");
+      generateAccessTokenMock.mockReturnValue("new-access-token");
+      userSessionUpdateMock.mockResolvedValue({ id: 55 } as never);
+      userSessionCreateMock.mockResolvedValue({ id: 56 } as never);
+      transactionMock.mockImplementation(async () => [] as never);
+
+      await expect(service.refresh("refresh-token")).resolves.toEqual({
+        user: {
+          id: 12,
+          email: "player@example.com",
+          username: "Player",
+          role: "USER",
+          isEmailVerified: true,
+          hasPassword: true,
+        },
+        accessToken: "new-access-token",
+        refreshToken: "rotated-refresh-token",
+      });
+
+      expect(userSessionUpdateMock).toHaveBeenCalledWith({
+        where: { id: 55 },
+        data: { revokedAt: expect.any(Date) },
+      });
+      expect(userSessionCreateMock).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userId: 12,
+          tokenHash: hashToken("rotated-refresh-token"),
+          expiresAt: expect.any(Date),
+        }),
+      });
+    });
+
+    it("rejects a refresh token if the user no longer exists", async () => {
+      verifyRefreshTokenMock.mockReturnValue({ sub: "12" } as never);
+      userSessionFindFirstMock.mockResolvedValue({
+        id: 55,
+        userId: 12,
+      } as never);
+      userFindUniqueMock.mockResolvedValue(null);
+
+      await expect(service.refresh("refresh-token")).rejects.toMatchObject({
+        code: "INVALID_REFRESH_TOKEN",
+      });
+      expect(transactionMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("revokeRefreshToken", () => {
+    it("revokes only active sessions matching the refresh token hash", async () => {
+      userSessionUpdateManyMock.mockResolvedValue({ count: 1 } as never);
+
+      await service.revokeRefreshToken("refresh-token");
+
+      expect(userSessionUpdateManyMock).toHaveBeenCalledWith({
+        where: {
+          tokenHash: hashToken("refresh-token"),
+          revokedAt: null,
+        },
+        data: { revokedAt: expect.any(Date) },
+      });
+    });
+  });
+
+  describe("changePassword", () => {
+    it("requires the current password for password users", async () => {
+      userFindUniqueMock.mockResolvedValue(user as never);
+
+      await expect(
+        service.changePassword(12, { newPassword: "new-password" }),
+      ).rejects.toMatchObject({ code: "INVALID_CURRENT_PASSWORD" });
+      expect(verifyPasswordMock).not.toHaveBeenCalled();
+      expect(hashPasswordMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects an incorrect current password", async () => {
+      userFindUniqueMock.mockResolvedValue(user as never);
+      verifyPasswordMock.mockResolvedValue(false);
+
+      await expect(
+        service.changePassword(12, {
+          currentPassword: "wrong-password",
+          newPassword: "new-password",
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_CURRENT_PASSWORD" });
+      expect(hashPasswordMock).not.toHaveBeenCalled();
+    });
+
+    it("allows OAuth-only users to set their first password and revokes sessions", async () => {
+      userFindUniqueMock.mockResolvedValue({
+        ...user,
+        passwordHash: null,
+      } as never);
+      hashPasswordMock.mockResolvedValue("first-password-hash");
+      userUpdateMock.mockResolvedValue(user as never);
+      userSessionUpdateManyMock.mockResolvedValue({ count: 2 } as never);
+      transactionMock.mockImplementation(async () => [] as never);
+
+      await expect(
+        service.changePassword(12, { newPassword: "new-password" }),
+      ).resolves.toBeUndefined();
+
+      expect(hashPasswordMock).toHaveBeenCalledWith("new-password");
+      expect(userUpdateMock).toHaveBeenCalledWith({
+        where: { id: 12 },
+        data: { passwordHash: "first-password-hash" },
+      });
+      expect(userSessionUpdateManyMock).toHaveBeenCalledWith({
+        where: { userId: 12, revokedAt: null },
+        data: { revokedAt: expect.any(Date) },
+      });
+    });
+
+    it("changes a password for an existing password user and revokes sessions", async () => {
+      userFindUniqueMock.mockResolvedValue(user as never);
+      verifyPasswordMock.mockResolvedValue(true);
+      hashPasswordMock.mockResolvedValue("changed-password-hash");
+      userUpdateMock.mockResolvedValue(user as never);
+      userSessionUpdateManyMock.mockResolvedValue({ count: 2 } as never);
+      transactionMock.mockImplementation(async () => [] as never);
+
+      await expect(
+        service.changePassword(12, {
+          currentPassword: "current-password",
+          newPassword: "new-password",
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(verifyPasswordMock).toHaveBeenCalledWith(
+        "current-password",
+        "hashed-password",
+      );
+      expect(userUpdateMock).toHaveBeenCalledWith({
+        where: { id: 12 },
+        data: { passwordHash: "changed-password-hash" },
+      });
+      expect(userSessionUpdateManyMock).toHaveBeenCalledWith({
+        where: { userId: 12, revokedAt: null },
+        data: { revokedAt: expect.any(Date) },
+      });
     });
   });
 });

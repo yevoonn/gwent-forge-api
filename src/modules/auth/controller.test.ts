@@ -143,6 +143,27 @@ afterAll(() => {
 });
 
 describe("auth controller", () => {
+  it("returns auth health service data", () => {
+    jest.mocked(service.health).mockReturnValue({ status: "ok" } as never);
+    const response = createResponse();
+
+    controller.health(createRequest(), response);
+
+    expect(service.health).toHaveBeenCalled();
+    expect(response.status).toHaveBeenCalledWith(200);
+    expect(response.json).toHaveBeenCalledWith({ status: "ok" });
+  });
+
+  it("allows auth health service errors to propagate", () => {
+    jest.mocked(service.health).mockImplementation(() => {
+      throw new Error("health error");
+    });
+
+    expect(() =>
+      controller.health(createRequest(), createResponse()),
+    ).toThrow("health error");
+  });
+
   it("returns profile data for the authenticated user", async () => {
     const user = { id: 12, email: "player@example.com" };
     jest.mocked(service.getProfile).mockResolvedValue(user as never);
@@ -156,6 +177,56 @@ describe("auth controller", () => {
     expect(service.getProfile).toHaveBeenCalledWith(12);
     expect(response.status).toHaveBeenCalledWith(200);
     expect(response.json).toHaveBeenCalledWith({ user });
+  });
+
+  it("updates profile and change-password handlers", async () => {
+    const user = { id: 12, username: "NewPlayer" };
+    jest.mocked(service.updateProfile).mockResolvedValue(user as never);
+    jest.mocked(service.changePassword).mockResolvedValue(undefined);
+    const updateResponse = createResponse();
+
+    await controller.updateProfile(
+      createRequest({
+        userId: 12,
+        body: { username: "NewPlayer" },
+      }) as AuthenticatedRequest,
+      updateResponse,
+    );
+
+    expect(service.updateProfile).toHaveBeenCalledWith(12, {
+      username: "NewPlayer",
+    });
+    expect(updateResponse.status).toHaveBeenCalledWith(200);
+    expect(updateResponse.json).toHaveBeenCalledWith({ user });
+
+    const passwordResponse = createResponse();
+    await controller.changePassword(
+      createRequest({
+        userId: 12,
+        body: { newPassword: "new-password" },
+      }) as AuthenticatedRequest,
+      passwordResponse,
+    );
+
+    expect(service.changePassword).toHaveBeenCalledWith(12, {
+      newPassword: "new-password",
+    });
+    expect(passwordResponse.status).toHaveBeenCalledWith(204);
+    expect(passwordResponse.send).toHaveBeenCalled();
+  });
+
+  it("returns the admin profile for an authenticated admin", () => {
+    const response = createResponse();
+    const request = createRequest({ userId: 12 }) as AuthenticatedRequest;
+    request.user.role = "ADMIN";
+
+    controller.adminProfile(request, response);
+
+    expect(response.status).toHaveBeenCalledWith(200);
+    expect(response.json).toHaveBeenCalledWith({
+      message: "You have access to the admin profile",
+      user: request.user,
+    });
   });
 
   it("registers an account and returns status 201", async () => {
@@ -207,6 +278,59 @@ describe("auth controller", () => {
     });
   });
 
+  it("handles resend verification, forgot/reset password and verify email", async () => {
+    jest.mocked(service.resendVerification).mockResolvedValue(undefined);
+    jest.mocked(service.forgotPassword).mockResolvedValue(undefined);
+    jest.mocked(service.resetPassword).mockResolvedValue(undefined);
+    jest.mocked(service.verifyEmail).mockResolvedValue({
+      id: 12,
+      email: "player@example.com",
+    } as never);
+
+    const resendResponse = createResponse();
+    await controller.resendVerification(
+      createRequest({ body: { email: "player@example.com", lang: "pl" } }),
+      resendResponse,
+    );
+    expect(service.resendVerification).toHaveBeenCalledWith({
+      email: "player@example.com",
+      lang: "pl",
+    });
+    expect(resendResponse.status).toHaveBeenCalledWith(204);
+
+    const forgotResponse = createResponse();
+    await controller.forgotPassword(
+      createRequest({ body: { email: "player@example.com", lang: "pl" } }),
+      forgotResponse,
+    );
+    expect(service.forgotPassword).toHaveBeenCalledWith({
+      email: "player@example.com",
+      lang: "pl",
+    });
+    expect(forgotResponse.status).toHaveBeenCalledWith(200);
+
+    const resetResponse = createResponse();
+    await controller.resetPassword(
+      createRequest({ body: { token: "token", newPassword: "new-password" } }),
+      resetResponse,
+    );
+    expect(service.resetPassword).toHaveBeenCalledWith({
+      token: "token",
+      newPassword: "new-password",
+    });
+    expect(resetResponse.status).toHaveBeenCalledWith(200);
+
+    const verifyResponse = createResponse();
+    await controller.verifyEmail(
+      createRequest({ body: { token: "verification-token" } }),
+      verifyResponse,
+    );
+    expect(service.verifyEmail).toHaveBeenCalledWith({
+      token: "verification-token",
+    });
+    expect(verifyResponse.status).toHaveBeenCalledWith(200);
+  });
+
   it("revokes a refresh token on logout when present and clears the cookie", async () => {
     const response = createResponse();
 
@@ -223,11 +347,49 @@ describe("auth controller", () => {
     expect(response.status).toHaveBeenCalledWith(204);
   });
 
+  it("clears the refresh cookie and skips revocation when logout has no cookie", async () => {
+    const response = createResponse();
+
+    await controller.logout(createRequest(), response);
+
+    expect(service.revokeRefreshToken).not.toHaveBeenCalled();
+    expect(response.clearCookie).toHaveBeenCalledWith(
+      "refresh_token",
+      expect.objectContaining({ httpOnly: true, sameSite: "lax" }),
+    );
+  });
+
   it("rejects refresh requests without a refresh cookie", async () => {
     await expect(
       controller.refresh(createRequest(), createResponse()),
     ).rejects.toMatchObject({ code: "INVALID_REFRESH_TOKEN" });
     expect(service.refresh).not.toHaveBeenCalled();
+  });
+
+  it("rotates refresh cookie and returns the refreshed session", async () => {
+    jest.mocked(service.refresh).mockResolvedValue({
+      user: { id: 12, email: "player@example.com" },
+      accessToken: "new-access-token",
+      refreshToken: "new-refresh-token",
+    } as never);
+    const response = createResponse();
+
+    await controller.refresh(
+      createRequest({ cookies: { refresh_token: "old-refresh-token" } }),
+      response,
+    );
+
+    expect(service.refresh).toHaveBeenCalledWith("old-refresh-token");
+    expect(response.cookie).toHaveBeenCalledWith(
+      "refresh_token",
+      "new-refresh-token",
+      expect.objectContaining({
+        httpOnly: true,
+        sameSite: "lax",
+        maxAge: 604_800_000,
+      }),
+    );
+    expect(response.status).toHaveBeenCalledWith(200);
   });
 
   it("sets OAuth state cookie and redirects to Google", () => {
@@ -269,5 +431,125 @@ describe("auth controller", () => {
       expect.any(Object),
     );
     expect(getGoogleUserMock).not.toHaveBeenCalled();
+  });
+
+  it("redirects after Google OAuth cancellation", async () => {
+    const response = createResponse();
+
+    await controller.googleCallback(
+      createRequest({
+        query: { state: "state-token", error: "access_denied" },
+        cookies: { google_oauth_state: "state-token" },
+      }),
+      response,
+    );
+
+    expect(response.clearCookie).toHaveBeenCalled();
+    expect(response.redirect).toHaveBeenCalledWith(
+      "http://localhost:3000/?googleAuthError=cancelled",
+    );
+    expect(getGoogleUserMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a Google callback without an authorization code", async () => {
+    const response = createResponse();
+
+    await expect(
+      controller.googleCallback(
+        createRequest({
+          query: { state: "state-token" },
+          cookies: { google_oauth_state: "state-token" },
+        }),
+        response,
+      ),
+    ).rejects.toMatchObject({ code: "MISSING_GOOGLE_OAUTH_CODE" });
+    expect(getGoogleUserMock).not.toHaveBeenCalled();
+  });
+
+  it("completes a Google callback and sets the refresh cookie", async () => {
+    const googleUser = {
+      providerAccountId: "google-42",
+      email: "player@example.com",
+      emailVerified: true,
+    };
+    getGoogleUserMock.mockResolvedValue(googleUser);
+    jest.mocked(service.loginWithGoogle).mockResolvedValue({
+      user: { id: 12, email: "player@example.com" },
+      accessToken: "access-token",
+      refreshToken: "google-refresh-token",
+    } as never);
+    const response = createResponse();
+
+    await controller.googleCallback(
+      createRequest({
+        query: { state: "state-token", code: "google-code" },
+        cookies: { google_oauth_state: "state-token" },
+      }),
+      response,
+    );
+
+    expect(getGoogleUserMock).toHaveBeenCalledWith("google-code");
+    expect(service.loginWithGoogle).toHaveBeenCalledWith(googleUser);
+    expect(response.cookie).toHaveBeenCalledWith(
+      "refresh_token",
+      "google-refresh-token",
+      expect.objectContaining({
+        httpOnly: true,
+        sameSite: "lax",
+        maxAge: 604_800_000,
+      }),
+    );
+    expect(response.redirect).toHaveBeenCalledWith(
+      "http://localhost:3000/?googleAuthSuccess=1",
+    );
+  });
+
+  it("redirects for a Google account that is not linked", async () => {
+    getGoogleUserMock.mockResolvedValue({
+      providerAccountId: "google-42",
+      email: "player@example.com",
+      emailVerified: true,
+    });
+    const AuthenticationError =
+      (await import("../../errors/AuthenticationError.js")).default;
+    jest.mocked(service.loginWithGoogle).mockRejectedValue(
+      new AuthenticationError(
+        "GOOGLE_ACCOUNT_NOT_LINKED",
+        "Google account is not linked",
+      ),
+    );
+    const response = createResponse();
+
+    await controller.googleCallback(
+      createRequest({
+        query: { state: "state-token", code: "google-code" },
+        cookies: { google_oauth_state: "state-token" },
+      }),
+      response,
+    );
+
+    expect(response.redirect).toHaveBeenCalledWith(
+      "http://localhost:3000/?googleAuthError=account_not_linked",
+    );
+  });
+
+  it("propagates an unhandled Google callback error", async () => {
+    getGoogleUserMock.mockResolvedValue({
+      providerAccountId: "google-42",
+      email: "player@example.com",
+      emailVerified: true,
+    });
+    const error = new Error("Google login failed");
+    jest.mocked(service.loginWithGoogle).mockRejectedValue(error);
+
+    await expect(
+      controller.googleCallback(
+        createRequest({
+          query: { state: "state-token", code: "google-code" },
+          cookies: { google_oauth_state: "state-token" },
+        }),
+        createResponse(),
+      ),
+    ).rejects.toBe(error);
   });
 });
